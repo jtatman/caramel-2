@@ -1,7 +1,8 @@
-"""Caramel-2's local web page."""
+"""Caramel-2's web interface."""
 
 import argparse
 import json
+import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -214,7 +215,7 @@ HTML = r"""<!doctype html>
     <h1>Caramel-2</h1>
     <button type="button" class="link-btn theme-toggle" id="themeBtn">dark</button>
   </div>
-  <p class="subtitle">Local speech synthesis on Apple Silicon. Outputs are saved to <code>generations/</code>.</p>
+  <p class="subtitle">Local speech synthesis with MLX (NVIDIA CUDA / Apple Silicon). Outputs are saved to <code>generations/</code>.</p>
 
   <form id="form">
     <div class="row">
@@ -478,27 +479,63 @@ class Handler(BaseHTTPRequestHandler):
     def _from_local_page(self):
         # Other websites must not be able to use the model.
         host = self.headers.get("Host")
+        if not host or self.headers.get_content_type() != "application/json":
+            return False
+        origin = self.headers.get("Origin")
+        fetch_site = self.headers.get("Sec-Fetch-Site")
+        if fetch_site not in (None, "same-origin", "none"):
+            return False
+        bind_host = getattr(self.server, "bind_host", "127.0.0.1")
         port = self.server.server_port
-        return (host in (f"127.0.0.1:{port}", f"localhost:{port}")
-                and self.headers.get("Origin") in (None, f"http://{host}")
-                and self.headers.get_content_type() == "application/json")
+        if bind_host in ("127.0.0.1", "localhost", "::1"):
+            return (host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+                    and origin in (None, f"http://{host}"))
+        if bind_host not in ("0.0.0.0", "::", ""):
+            bracketed = f"[{bind_host}]" if ":" in bind_host else bind_host
+            allowed = {f"{bracketed}:{port}", f"127.0.0.1:{port}", f"localhost:{port}"}
+            if port in (80, 443):
+                allowed.update({bracketed, "127.0.0.1", "localhost"})
+            if host not in allowed:
+                return False
+        return origin in (None, f"http://{host}", f"https://{host}")
+
+
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Caramel-2 local web interface.")
-    parser.add_argument("--port", type=int, default=7860)
+    parser = argparse.ArgumentParser(description="Caramel-2 web interface.")
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Host/interface to bind (default: 127.0.0.1; use 0.0.0.0 for all interfaces).",
+    )
+    parser.add_argument("--port", type=int, default=7860, help="Port to listen on (default: 7860).")
     args = parser.parse_args()
+    server_cls = _IPv6ThreadingHTTPServer if ":" in args.host else ThreadingHTTPServer
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+        server = server_cls((args.host, args.port), Handler)
     except OSError as exc:
-        parser.error(f"can't use port {args.port} ({exc.strerror}). Try another one with --port.")
+        parser.error(f"can't bind {args.host}:{args.port} ({exc.strerror}). Try another --host or --port.")
+    server.bind_host = args.host
 
     print("Loading Caramel-2...", flush=True)
     t0 = time.perf_counter()
-    # MLX arrays belong to the thread that made them, so one thread loads and runs the model.
+    # MLX arrays belong to the thread that made them, and single-worker execution avoids GPU VRAM contention.
     model = ThreadPoolExecutor(max_workers=1)
     engine = model.submit(CaramelEngine).result()
-    print(f"Ready in {time.perf_counter() - t0:.2f}s. Open http://127.0.0.1:{args.port}", flush=True)
+    elapsed = time.perf_counter() - t0
+    if args.host in ("0.0.0.0", "::", ""):
+        display_host = f"[{args.host}]" if ":" in args.host else (args.host or "0.0.0.0")
+        print(
+            f"Ready in {elapsed:.2f}s on {engine.device_label}. "
+            f"Listening on http://{display_host}:{args.port} (local: http://127.0.0.1:{args.port})",
+            flush=True,
+        )
+    else:
+        display_host = f"[{args.host}]" if ":" in args.host else args.host
+        print(f"Ready in {elapsed:.2f}s on {engine.device_label}. Open http://{display_host}:{args.port}", flush=True)
 
     server.engine = engine
     server.model = model

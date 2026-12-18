@@ -1,4 +1,4 @@
-"""Caramel-2: text to speech on Apple Silicon, with MLX."""
+"""Caramel-2: text to speech with MLX (NVIDIA CUDA and Apple Silicon)."""
 
 import argparse
 import json
@@ -6,6 +6,7 @@ import math
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
@@ -305,26 +306,40 @@ class CaramelAcousticModel(nn.Module):
         raw = mx.load(str(path))
         renamed = {(k[len("feat_decoder."):] if k.startswith("feat_decoder.estimator.") else k): v.astype(mx.bfloat16)
                    for k, v in raw.items()}
-        # Fuse projection weights for Apple Silicon inference
+        del raw
+        # Fuse QKV and SwiGLU projection weights for MLX (CUDA / Metal) inference
         fused = {}
-        consumed = set()
-        for k in list(renamed.keys()):
-            if k in consumed:
-                continue
+        while renamed:
+            k, v = renamed.popitem()
             if k.endswith(".self_attn.q_proj.weight"):
                 pre = k[:-len("q_proj.weight")]
-                qk, kk, vk = pre + "q_proj.weight", pre + "k_proj.weight", pre + "v_proj.weight"
-                fused[pre + "qkv_proj.weight"] = mx.concatenate([renamed[qk], renamed[kk], renamed[vk]], axis=0)
-                consumed.update((qk, kk, vk))
+                kv_k = renamed.pop(pre + "k_proj.weight")
+                kv_v = renamed.pop(pre + "v_proj.weight")
+                fused[pre + "qkv_proj.weight"] = mx.concatenate([v, kv_k, kv_v], axis=0)
+            elif k.endswith(".self_attn.k_proj.weight"):
+                pre = k[:-len("k_proj.weight")]
+                q = renamed.pop(pre + "q_proj.weight")
+                kv_v = renamed.pop(pre + "v_proj.weight")
+                fused[pre + "qkv_proj.weight"] = mx.concatenate([q, v, kv_v], axis=0)
+            elif k.endswith(".self_attn.v_proj.weight"):
+                pre = k[:-len("v_proj.weight")]
+                q = renamed.pop(pre + "q_proj.weight")
+                kv_k = renamed.pop(pre + "k_proj.weight")
+                fused[pre + "qkv_proj.weight"] = mx.concatenate([q, kv_k, v], axis=0)
             elif k.endswith(".mlp.gate_proj.weight"):
                 pre = k[:-len("gate_proj.weight")]
-                gk, uk = pre + "gate_proj.weight", pre + "up_proj.weight"
-                fused[pre + "gate_up_proj.weight"] = mx.concatenate([renamed[gk], renamed[uk]], axis=0)
-                consumed.update((gk, uk))
-            elif not k.endswith((".self_attn.k_proj.weight", ".self_attn.v_proj.weight", ".mlp.up_proj.weight")):
-                fused[k] = renamed[k]
+                up = renamed.pop(pre + "up_proj.weight")
+                fused[pre + "gate_up_proj.weight"] = mx.concatenate([v, up], axis=0)
+            elif k.endswith(".mlp.up_proj.weight"):
+                pre = k[:-len("up_proj.weight")]
+                gate = renamed.pop(pre + "gate_proj.weight")
+                fused[pre + "gate_up_proj.weight"] = mx.concatenate([gate, v], axis=0)
+            else:
+                fused[k] = v
         self.load_weights(list(fused.items()), strict=True)
+        del fused
         mx.eval(self.parameters())
+        mx.clear_cache()
 
 
 # ---------------------------------------------------------------------------
@@ -361,9 +376,21 @@ class CaramelVocoder:
                                 sd[f"{bp}.up_w"], sd[f"{bp}.up_b"], stride, pad * 2 - (stride % 2), rus))
         self.out_a, self.out_w, self.out_b = sd["out.a"], sd["out.w"], sd["out.b"]
         mx.eval(*sd.values())
+        del sd
+        mx.clear_cache()
 
-    def decode(self, latents: mx.array, state: Optional[dict] = None) -> np.ndarray:
+    def decode(self, latents: mx.array, state: Optional[dict] = None, chunk_frames: int = 16) -> np.ndarray:
         """Decode a full utterance or carry convolution history between live chunks."""
+        if state is None and chunk_frames > 0 and latents.shape[1] > chunk_frames:
+            # Decode long utterances in bounded chunks using the exact causal overlap-add state
+            # so discrete GPUs (e.g. 4 GiB VRAM) stay well within physical VRAM.
+            chunk_state: dict = {}
+            parts = []
+            for start in range(0, latents.shape[1], chunk_frames):
+                parts.append(self.decode(latents[:, start:start + chunk_frames, :], chunk_state))
+            del chunk_state
+            return np.concatenate(parts)
+
         def causal(key, x, w, b, pad, groups=1, dil=1):
             if state is not None:
                 # The next chunk needs exactly the inputs covered by left padding.
@@ -561,11 +588,41 @@ def _score_candidates(candidates: list, ref_feat: np.ndarray, sr: int = SAMPLE_R
     return best_idx
 
 
-class CaramelEngine:
-    def __init__(self, weights_dir: Path = WEIGHTS):
+def _configure_device() -> str:
+    """Configure MLX memory/cache limits for the active backend and return a label."""
+    cuda_mod = getattr(mx, "cuda", None)
+    metal_mod = getattr(mx, "metal", None)
+    if cuda_mod is not None and cuda_mod.is_available():
+        mx.set_default_device(mx.gpu)
+        info = mx.device_info()
+        name = str(info.get("device_name") or "NVIDIA GPU")
+        total = int(info.get("total_memory") or 0)
+        if total > 0:
+            # Leave headroom for CUDA context, cuBLAS/cuDNN workspaces, and display server
+            mx.set_memory_limit(max(2 * 1024**3, int(total * 0.88)))
+            mx.set_cache_limit(128 * 1024**2 if total <= 6 * 1024**3 else 256 * 1024**2)
+            return f"{name} (CUDA, {total // (1024**2)} MiB)"
+        mx.set_cache_limit(256 * 1024**2)
+        return f"{name} (CUDA)"
+    if metal_mod is not None and metal_mod.is_available():
         # Keep macOS responsive on unified-memory Macs
         mx.set_memory_limit(6 * 1024**3)
         mx.set_cache_limit(256 * 1024**2)
+        info = mx.device_info()
+        name = str(info.get("device_name") or "Apple Silicon")
+        return f"{name} (Metal)"
+    print(
+        "Warning: No GPU backend detected in MLX (running on CPU). "
+        "On Linux with an NVIDIA GPU, install mlx[cuda13]==0.32.5 (CUDA 13) or mlx[cuda]==0.32.5 (CUDA 12).",
+        file=sys.stderr,
+        flush=True,
+    )
+    return "CPU"
+
+
+class CaramelEngine:
+    def __init__(self, weights_dir: Path = WEIGHTS):
+        self.device_label = _configure_device()
 
         self.cfg = json.loads((weights_dir / "config.json").read_text())
         self.patch_size = int(self.cfg["patch_size"])
@@ -585,9 +642,11 @@ class CaramelEngine:
             for v in VOICES
             if f"{v}.bk" in raw_voices
         }
+        del raw_voices
         self.model = CaramelAcousticModel(self.cfg)
         self.model.load_checkpoint(weights_dir / "model.safetensors")
         self.vocoder = CaramelVocoder(weights_dir / "vocoder.safetensors", self.cfg["vocoder_rates"])
+        mx.clear_cache()
 
         self._flow_steps: Dict[int, object] = {}
         self._ar_steps: Dict[Tuple[int, int], object] = {}
@@ -829,7 +888,7 @@ class CaramelEngine:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Caramel-2 speech synthesis on Apple Silicon (MLX).")
+    parser = argparse.ArgumentParser(description="Caramel-2 speech synthesis with MLX (NVIDIA CUDA / Apple Silicon).")
     parser.add_argument("text", help="Text to speak (supports natural punctuation, um/uh, and <p:200>/<p:500>/<p:900>).")
     parser.add_argument("-v", "--voice", choices=VOICES, default="caramel-2-female", help="Voice (default: caramel-2-female).")
     parser.add_argument("--tone", choices=tuple(STYLES), default="normal", help="Delivery tone (default: normal).")
@@ -849,6 +908,7 @@ def main():
         parser.error(f"the model isn't in {WEIGHTS}. README.md has the download command.")
 
     engine = CaramelEngine()
+    print(f"Using {engine.device_label}", flush=True)
     path, duration, elapsed = engine.generate(args.text, voice=args.voice, seed=args.seed, steps=args.steps,
                                               style=args.tone, schedule=args.schedule, output=args.output,
                                               best_of=args.best_of)
