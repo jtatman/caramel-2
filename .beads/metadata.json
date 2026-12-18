@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "caramel_2",
+  "project_id": "674f9e6b-5452-4c05-b20a-d6f9f7cd8333"
+}
